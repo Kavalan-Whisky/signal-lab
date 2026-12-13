@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>訊號處理實驗室 Signal Lab</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#0f1724;color:#e8eef6}
+header{padding:14px 16px 6px}h1{margin:0;font-size:1.45rem}.sub{color:#9fb3c8;margin:4px 0 0;font-size:.9rem}
+main{max-width:900px;margin:0 auto;padding:10px 12px 24px}
+.panel{background:#17263a;border:1px solid #29435f;border-radius:12px;padding:12px;margin:10px 0}
+canvas{width:100%;height:auto;display:block;background:#0a1220;border-radius:10px}
+label{display:block;font-size:.9rem;color:#c6d4e4;margin:10px 0 2px}
+input[type=range]{width:100%;min-height:36px}select{font-size:1rem;padding:9px;border-radius:8px;width:100%}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:0 18px}@media(max-width:560px){.grid{grid-template-columns:1fr}}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px}
+.stat{background:#101c2b;border-radius:9px;padding:9px}.stat b{display:block;font-size:1.05rem}.stat span{color:#9fb3c8;font-size:.8rem}
+#aliasWarn{font-weight:800;min-height:1.4em}.warn{color:#ffb02e}.fine{color:#5ee08a}
+.legend{font-size:.87rem;color:#c6d4e4;line-height:1.65}
+footer{color:#8499ae;font-size:.8rem;padding:14px 16px 28px;max-width:900px;margin:0 auto;line-height:1.6}
+h2{margin:4px 0 8px;font-size:1.05rem}
+</style>
+</head>
+<body>
+<header><h1>📡 訊號處理實驗室</h1><p class="sub">波形產生器、取樣與混疊（aliasing）、濾波器與 FFT 頻譜，一次玩懂。</p></header>
+<main>
+<div class="panel"><div class="grid">
+<div><label for="waveSel">波形</label><select id="waveSel">
+<option value="sine">正弦波 sine</option><option value="square">方波 square</option>
+<option value="saw">鋸齒波 saw</option><option value="noise">雜訊 noise</option></select></div>
+<div><label for="filterSel">濾波器（作用於連續訊號）</label><select id="filterSel">
+<option value="none">無濾波</option><option value="lowpass">低通 lowpass</option>
+<option value="highpass">高通 highpass</option></select></div>
+<div><label>訊號頻率 <b id="freqVal"></b></label><input type="range" id="freq" min="1" max="80" step="1" value="10"></div>
+<div><label>振幅 <b id="ampVal"></b></label><input type="range" id="amp" min="0.1" max="1" step="0.05" value="0.8"></div>
+<div><label>取樣率 fs <b id="fsVal"></b></label><input type="range" id="fs" min="8" max="240" step="1" value="60"></div>
+<div><label>濾波截止頻率 <b id="cutVal"></b></label><input type="range" id="cutoff" min="1" max="60" step="1" value="15"></div>
+</div>
+<div id="aliasWarn" role="status"></div>
+<div class="stats">
+<div class="stat"><span>奈奎斯特頻率 fs/2</span><b id="nyqOut">—</b></div>
+<div class="stat"><span>表觀（混疊）頻率</span><b id="aliasOut">—</b></div>
+<div class="stat"><span>FFT 頻譜峰值</span><b id="peakOut">—</b></div>
+<div class="stat"><span>取樣點數（1 秒）</span><b id="nOut">—</b></div>
+</div></div>
+<div class="panel"><h2>時域：連續訊號（藍）· 取樣點（橘）· sinc 重建（綠）</h2>
+<canvas id="timeCv" width="820" height="280" aria-label="時域圖"></canvas>
+<p class="legend">試著把取樣率降到訊號頻率的兩倍以下：取樣點會「看起來」像一條低頻波——這就是混疊，重建出的綠線也會跟著錯。</p></div>
+<div class="panel"><h2>頻域：FFT 頻譜（取樣後訊號，256 點）</h2>
+<canvas id="freqCv" width="820" height="240" aria-label="頻譜圖"></canvas>
+<p class="legend">方波與鋸齒波會出現奇／全諧波；低通濾波會壓低高頻諧波，高通則削弱基頻。頻譜以自製 radix-2 FFT 計算。</p></div>
+</main>
+<footer>免責聲明：本網站為非營利教育用途的訊號處理模擬，濾波器為一階近似、雜訊為固定種子偽隨機、重建採截斷 sinc 內插，結果僅供教學理解，不代表專業量測或音訊工程規格。所有運算皆在本機瀏覽器進行，不上傳任何資料。</footer>
+<script>
+(function(){
+"use strict";
+var params={wave:"sine",freq:10,amp:0.8,fs:60,filter:"none",cutoff:15,duration:1};
+function hashNoise(i){ // deterministic pseudo-noise in [-1,1]
+ var x=Math.sin(i*127.1+311.7)*43758.5453;return (x-Math.floor(x))*2-1;
+}
+function waveValue(type,t,freq,amp){
+ amp=(amp==null?1:amp);var ph=freq*t;
+ switch(type){
+  case "square":return amp*(Math.sin(2*Math.PI*ph)>=0?1:-1);
+  case "saw":return amp*(2*(ph-Math.floor(ph))-1);
+  case "noise":return amp*hashNoise(Math.floor(t*1000));
+  default:return amp*Math.sin(2*Math.PI*ph);
+ }
+}
+// one-pole RC filter over a sample array at rate rate
+function applyFilter(samples,type,cutoff,rate){
+ if(type==="none"||!samples.length)return samples.slice();
+ var dt=1/rate,rc=1/(2*Math.PI*Math.max(0.01,cutoff));
+ var alpha=dt/(rc+dt),out=new Array(samples.length),y=0,prevX=samples[0];
+ for(var i=0;i<samples.length;i++){
+   if(type==="lowpass"){y+=alpha*(samples[i]-y);out[i]=y;}
+   else{ // highpass: y = (1-alpha)*(y + x - prevX)
+     y=(1-alpha)*(y+samples[i]-prevX);out[i]=y;prevX=samples[i];
+   }
+ }
+ return out;
+}
+// continuous (high-res 1000 Hz) filtered signal, then sampled at fs
+function continuousAt(p,t){
+ // analytic for unfiltered; filtered path precomputed in analyze()
+ return waveValue(p.wave,t,p.freq,p.amp);
+}
+function sampleSignal(p){
+ p=p||params;
+ var n=Math.max(2,Math.round(p.fs*p.duration)),out=[];
+ if(p.filter==="none"){
+   for(var i=0;i<n;i++)out.push(waveValue(p.wave,i/p.fs,p.freq,p.amp));
+   return out;
+ }
+ var hiRate=1000,hiN=Math.round(hiRate*p.duration),hi=[];
+ for(var j=0;j<hiN;j++)hi.push(waveValue(p.wave,j/hiRate,p.freq,p.amp));
+ var filt=applyFilter(hi,p.filter,p.cutoff,hiRate);
+ for(var k=0;k<n;k++){
+   var idx=Math.min(hiN-1,Math.round(k/p.fs*hiRate));
+   out.push(filt[idx]);
+ }
+ return out;
+}
+// iterative radix-2 FFT; input real array, length power of two
+function fft(re,im){
+ var n=re.length;
+ for(var i=1,j=0;i<n;i++){
+   var bit=n>>1;
+   for(;j&bit;bit>>=1)j^=bit;
+   j^=bit;
+   if(i<j){var tr=re[i];re[i]=re[j];re[j]=tr;var ti=im[i];im[i]=im[j];im[j]=ti;}
+ }
+ for(var len=2;len<=n;len<<=1){
+   var ang=-2*Math.PI/len,wr=Math.cos(ang),wi=Math.sin(ang);
+   for(var s=0;s<n;s+=len){
+     var cwr=1,cwi=0;
+     for(var k=0;k<len/2;k++){
+       var ur=re[s+k],ui=im[s+k];
+       var vr=re[s+k+len/2]*cwr-im[s+k+len/2]*cwi;
+       var vi=re[s+k+len/2]*cwi+im[s+k+len/2]*cwr;
+       re[s+k]=ur+vr;im[s+k]=ui+vi;
+       re[s+k+len/2]=ur-vr;im[s+k+len/2]=ui-vi;
+       var nwr=cwr*wr-cwi*wi;cwi=cwr*wi+cwi*wr;cwr=nwr;
+     }
+   }
+ }
+ return {re:re,im:im};
+}
+function computeSpectrum(samples,fs,size){
+ size=size||256;
+ var re=new Array(size).fill(0),im=new Array(size).fill(0);
+ // Hann window over available samples to reduce leakage
+ var m=Math.min(samples.length,size);
+ for(var i=0;i<m;i++){
+   var w=m>1?0.5*(1-Math.cos(2*Math.PI*i/(m-1))):1;
+   re[i]=samples[i]*w;
+ }
+ fft(re,im);
+ var mags=[],peakBin=0,peakMag=-1;
+ for(var b=0;b<size/2;b++){
+   var mag=Math.hypot(re[b],im[b])/(m/4||1); // ~amplitude for sine
+   mags.push(mag);
+   if(b>0&&mag>peakMag){peakMag=mag;peakBin=b;}
+ }
+ return {mags:mags,binHz:fs/size,peakBin:peakBin,
+   peakFreq:peakBin*fs/size,peakMag:peakMag,size:size};
+}
+function aliasFreq(freq,fs){
+ var k=Math.round(freq/fs);
+ return Math.abs(freq-k*fs);
+}
+function sinc(x){if(Math.abs(x)<1e-9)return 1;return Math.sin(Math.PI*x)/(Math.PI*x);}
+function reconstruct(samples,fs,t){
+ var center=t*fs,sum=0,lo=Math.max(0,Math.floor(center)-24),hi=Math.min(samples.length-1,Math.ceil(center)+24);
+ for(var n=lo;n<=hi;n++)sum+=samples[n]*sinc(center-n);
+ return sum;
+}
+function filteredContinuous(p){
+ var hiRate=1000,hiN=Math.round(hiRate*p.duration),hi=[];
+ for(var j=0;j<hiN;j++)hi.push(waveValue(p.wave,j/hiRate,p.freq,p.amp));
+ return {rate:hiRate,values:p.filter==="none"?hi:applyFilter(hi,p.filter,p.cutoff,hiRate)};
+}
+function analyze(p){
+ p=Object.assign({},params,p||{});
+ var samples=sampleSignal(p);
+ var spec=computeSpectrum(samples,p.fs,256);
+ var nyq=p.fs/2,aliased=p.freq>nyq;
+ return {params:p,samples:samples,continuous:filteredContinuous(p),spectrum:spec,nyquist:nyq,
+   aliased:aliased,aliasFreq:aliasFreq(p.freq,p.fs),
+   peakFreq:spec.peakFreq};
+}
+// ---- charts ----
+function ctxOf(id){var c=document.getElementById(id);if(!c)return null;
+ try{return c.getContext?c.getContext("2d"):null;}catch(e){return null;}}
+var tCtx=ctxOf("timeCv"),fCtx=ctxOf("freqCv");
+function drawTime(a){
+ if(!tCtx)return;var W=820,H=280,mid=H/2,scale=H*0.42;
+ tCtx.clearRect(0,0,W,H);
+ tCtx.strokeStyle="#29435f";tCtx.beginPath();tCtx.moveTo(0,mid);tCtx.lineTo(W,mid);tCtx.stroke();
+ var p=a.params,view=Math.min(0.5,p.duration); // show first 0.5 s
+ // reconstructed (green)
+ tCtx.strokeStyle="#5ee08a";tCtx.lineWidth=2;tCtx.beginPath();
+ for(var px=0;px<=W;px+=4){var t=px/W*view;var y=mid-reconstruct(a.samples,p.fs,t)*scale;
+   if(px===0)tCtx.moveTo(px,y);else tCtx.lineTo(px,y);}
+ tCtx.stroke();
+ // continuous (blue)
+ tCtx.strokeStyle="#4da3ff";tCtx.lineWidth=2;tCtx.beginPath();
+ for(var q=0;q<=W;q+=2){var tt=q/W*view;
+   var ci=Math.min(a.continuous.values.length-1,Math.round(tt*a.continuous.rate));
+   var v=a.continuous.values[ci];
+   var yy=mid-v*scale;if(q===0)tCtx.moveTo(q,yy);else tCtx.lineTo(q,yy);}
+ tCtx.stroke();
+ // sample points (orange)
+ tCtx.fillStyle="#ffb02e";
+ a.samples.forEach(function(s,i){var t=i/p.fs;if(t>view)return;
+   tCtx.beginPath();tCtx.arc(t/view*W,mid-s*scale,4,0,7);tCtx.fill();});
+}
+function drawFreq(a){
+ if(!fCtx)return;var W=820,H=240;
+ fCtx.clearRect(0,0,W,H);
+ var mags=a.spectrum.mags,max=0.001;
+ mags.forEach(function(m){if(m>max)max=m;});
+ var bw=W/mags.length;
+ mags.forEach(function(m,i){
+   var h=m/max*(H-30);
+   fCtx.fillStyle=(i===a.spectrum.peakBin)?"#ffb02e":"#4da3ff";
+   fCtx.fillRect(i*bw,H-h,Math.max(1,bw-1),h);
+ });
+ fCtx.fillStyle="#9fb3c8";fCtx.font="13px sans-serif";
+ fCtx.fillText("0 Hz",6,H-6);
+ var nyqTxt="奈奎斯特 "+a.nyquist.toFixed(0)+" Hz";
+ fCtx.fillText(nyqTxt,W-fCtx.measureText(nyqTxt).width-6,H-6);
+ fCtx.fillText("峰值 "+a.peakFreq.toFixed(1)+" Hz",6,18);
+}
+function refresh(){
+ var a=analyze();
+ document.getElementById("freqVal").textContent=params.freq+" Hz";
+ document.getElementById("ampVal").textContent=params.amp.toFixed(2);
+ document.getElementById("fsVal").textContent=params.fs+" Hz";
+ document.getElementById("cutVal").textContent=params.cutoff+" Hz";
+ document.getElementById("nyqOut").textContent=a.nyquist.toFixed(1)+" Hz";
+ document.getElementById("aliasOut").textContent=a.aliasFreq.toFixed(1)+" Hz";
+ document.getElementById("peakOut").textContent=a.peakFreq.toFixed(1)+" Hz";
+ document.getElementById("nOut").textContent=a.samples.length;
+ var w=document.getElementById("aliasWarn");
+ if(a.aliased){w.className="warn";
+   w.textContent="⚠️ 混疊中！訊號 "+params.freq+" Hz > 奈奎斯特 "+a.nyquist.toFixed(1)+
+     " Hz，取樣後看起來像 "+a.aliasFreq.toFixed(1)+" Hz。";}
+ else{w.className="fine";
+   w.textContent="✅ 取樣率足夠（fs > 2×訊號頻率），重建忠實。";}
+ drawTime(a);drawFreq(a);
+ return a;
+}
+function setParams(p){Object.assign(params,p||{});
+ var map={wave:"waveSel",filter:"filterSel",freq:"freq",amp:"amp",fs:"fs",cutoff:"cutoff"};
+ Object.keys(map).forEach(function(k){var el=document.getElementById(map[k]);
+   if(el)el.value=params[k];});
+ return refresh();
+}
+[["waveSel","wave"],["filterSel","filter"]].forEach(function(pair){
+ document.getElementById(pair[0]).addEventListener("change",function(e){
+   params[pair[1]]=e.target.value;refresh();});});
+[["freq","freq"],["amp","amp"],["fs","fs"],["cutoff","cutoff"]].forEach(function(pair){
+ document.getElementById(pair[0]).addEventListener("input",function(e){
+   params[pair[1]]=parseFloat(e.target.value);refresh();});});
+refresh();
+window.__app={params:params,waveValue:waveValue,applyFilter:applyFilter,
+ sampleSignal:sampleSignal,fft:fft,computeSpectrum:computeSpectrum,
+ aliasFreq:aliasFreq,sinc:sinc,reconstruct:reconstruct,analyze:analyze,
+ setParams:setParams,refresh:refresh};
+})();
+</script>
+</body>
+</html>
